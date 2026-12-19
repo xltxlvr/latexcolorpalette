@@ -5,13 +5,13 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QPushButton, QLabel,
     QTabWidget, QGridLayout, QLineEdit, QFrame, QHBoxLayout,
     QMessageBox, QComboBox, QCheckBox, QSpinBox, QInputDialog,
-    QMenu
+    QMenu, QToolButton, QWidgetAction
 )
 from PySide6.QtGui import (
-    QColor, QPalette, QGuiApplication, QShortcut, 
+    QColor, QPalette, QGuiApplication, QShortcut,
     QKeySequence, QAction, QIcon
 )
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QSizePolicy
 import colorsys
 import random
@@ -106,6 +106,68 @@ BASE_COLORS = {
 
 # dvipsnames는 하드코딩하지 않고 dvipsnam.def(원본 이름·대소문자 유지)에서 읽습니다.
 
+# 팔레트 이름 → 검색 결과에 붙는 약어 (표시 순서도 이 순서를 따릅니다)
+PALETTE_SHORT_NAMES = {
+    "base (xcolor)": "B",
+    "dvipsnames (graphicx)": "D",
+    "x11names (xcolor)": "X",
+    "svgnames (xcolor)": "S",
+    "latexcolors": "L",
+    "xkcdcolors": "xk",
+    "usercolordef (local)": "U",
+}
+
+# --- 2-1. 검색 대상 패널 다중 선택 위젯 ---
+class PaletteSelector(QToolButton):
+    """눌러서 여는 체크박스 목록. 항목을 체크해도 메뉴가 닫히지 않아 여러 패널을 한 번에 고를 수 있습니다.
+    아무것도 체크하지 않으면 '현재 콤보박스의 패널만' 검색하는 기본 동작입니다."""
+    selectionChanged = Signal()
+
+    def __init__(self, names, parent=None):
+        super().__init__(parent)
+        self.setPopupMode(QToolButton.InstantPopup)
+        self._menu = QMenu(self)
+        self._checks = {}
+        for name in names:
+            cb = QCheckBox(f"{name}  [{PALETTE_SHORT_NAMES.get(name, name)}]")
+            cb.setStyleSheet("QCheckBox { padding: 3px 12px; }")
+            cb.toggled.connect(self._on_toggled)
+            act = QWidgetAction(self._menu)
+            act.setDefaultWidget(cb)
+            self._menu.addAction(act)
+            self._checks[name] = cb
+        self._menu.addSeparator()
+        self._menu.addAction("모두 선택", lambda: self.set_all(True))
+        self._menu.addAction("선택 해제 (현재 패널만)", lambda: self.set_all(False))
+        self.setMenu(self._menu)
+        self._update_text()
+
+    def selected(self):
+        return [n for n, cb in self._checks.items() if cb.isChecked()]
+
+    def set_all(self, checked):
+        for cb in self._checks.values():
+            cb.blockSignals(True)
+            cb.setChecked(checked)
+            cb.blockSignals(False)
+        self._on_toggled()
+
+    def _on_toggled(self, *_):
+        self._update_text()
+        self.selectionChanged.emit()
+
+    def _update_text(self):
+        sel = self.selected()
+        if not sel:
+            self.setText("검색 대상: 현재 패널")
+            self.setToolTip("체크한 패널들만 함께 검색합니다. 아무것도 체크하지 않으면 현재 패널만 검색합니다.")
+        elif len(sel) == len(self._checks):
+            self.setText("검색 대상: 모든 패널")
+            self.setToolTip("\n".join(sel))
+        else:
+            self.setText("검색 대상: " + ", ".join(PALETTE_SHORT_NAMES.get(n, n) for n in sel))
+            self.setToolTip("\n".join(sel))
+
 # --- 3. 커스텀 버튼 위젯 ---
 class ColorButton(QPushButton):
     def __init__(self, display_name, actual_name, hexcode, color_data, parent_widget, full_pal_name=""):
@@ -166,7 +228,8 @@ class ColorButton(QPushButton):
 def resource_path(relative_path):
     if hasattr(sys, "_MEIPASS"):
         return os.path.join(sys._MEIPASS, relative_path)
-    return os.path.join(os.path.abspath("."), relative_path)
+    # 실행 위치(현재 작업 폴더)와 무관하게 이 스크립트가 있는 폴더를 기준으로 합니다.
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), relative_path)
 
 def parse_tex_colors(path):
     colors = {}
@@ -333,9 +396,9 @@ class LatexColorTabs(QWidget):
         self.search.textChanged.connect(self.trigger_search)
         search_layout.addWidget(self.search)
 
-        self.global_search_cb = QCheckBox("모든 패널 검색")
-        self.global_search_cb.stateChanged.connect(self.trigger_search)
-        search_layout.addWidget(self.global_search_cb)
+        self.palette_selector = PaletteSelector(list(PALETTE_SHORT_NAMES))
+        self.palette_selector.selectionChanged.connect(self.trigger_search)
+        search_layout.addWidget(self.palette_selector)
         layout.addLayout(search_layout)
 
         # RGB 검색창
@@ -608,29 +671,16 @@ class LatexColorTabs(QWidget):
             # 일반 검색: 특수기호 제거
             search_query = re.sub(r'[^a-z0-9]', '', raw_text.lower())
             
-        is_global = self.global_search_cb.isChecked()
+        # 체크한 패널이 있으면 그 패널들만, 없으면 콤보박스의 현재 패널만 검색
+        selected = self.palette_selector.selected()
+        is_global = bool(selected)
         results = []
 
-        # SHORT_NAMES = {
-        #     "base (xcolor)": "base",
-        #     "dvipsnames (graphicx)": "dvips",
-        #     "x11names (xcolor)": "x11",
-        #     "svgnames (xcolor)": "svg",
-        #     "latexcolors": "latex",
-        #     "usercolordef (local)": "local"
-        # }
-        SHORT_NAMES = {
-            "base (xcolor)": "B",
-            "dvipsnames (graphicx)": "D",
-            "x11names (xcolor)": "X",
-            "svgnames (xcolor)": "S",
-            "latexcolors": "L",
-            "xkcdcolors": "xk",
-            "usercolordef (local)": "U"
-        }
+        SHORT_NAMES = PALETTE_SHORT_NAMES
 
         if is_global:
-            for pal_name, pal_data in self.all_palettes.items():
+            for pal_name in selected:
+                pal_data = self.all_palettes.get(pal_name, {})
                 short_pal = SHORT_NAMES.get(pal_name, "misc")
                 for c_name, c_data in pal_data.items():
                     # 💡 수정된 부분: 비교를 위해 c_name을 소문자로 먼저 바꾼 뒤 특수기호 제거
@@ -665,8 +715,9 @@ class LatexColorTabs(QWidget):
 
         # 💡 전체 검색일 때만 알파벳순으로 섞어서 정렬하고,
         # 단일 패널일 때는 딕셔너리의 고유 순서(latexcolors는 매뉴얼 순서)를 그대로 유지!
+        # 같은 이름(대소문자만 다른 경우 포함)이 인접하도록 정렬 → 패널별 정의 비교가 쉬움
         if is_global:
-            results.sort(key=lambda x: x[1])
+            results.sort(key=lambda x: (x[1].lower(), x[1]))
 
         self.populate_tabs(results)
 
@@ -725,24 +776,16 @@ class LatexColorTabs(QWidget):
         tol_g_scale = tol_g / 255.0
         tol_b_scale = tol_b / 255.0
 
-        is_global = self.global_search_cb.isChecked()
+        selected = self.palette_selector.selected()
+        is_global = bool(selected)
         results = []
 
-        search_target = (
-            self.all_palettes
-            if is_global
-            else {self.combo_box.currentText(): self.all_palettes.get(self.combo_box.currentText(), {})}
-        )
+        if is_global:
+            search_target = {n: self.all_palettes.get(n, {}) for n in selected}
+        else:
+            search_target = {self.combo_box.currentText(): self.all_palettes.get(self.combo_box.currentText(), {})}
 
-        SHORT_NAMES = {
-            "base (xcolor)": "B",
-            "dvipsnames (graphicx)": "D",
-            "x11names (xcolor)": "X",
-            "svgnames (xcolor)": "S",
-            "latexcolors": "L",
-            "xkcdcolors": "xk",
-            "usercolordef (local)": "U",
-        }
+        SHORT_NAMES = PALETTE_SHORT_NAMES
 
         # 기준 RGB → HSV 변환 (빈 값은 자동으로 127로 계산되어 중앙값을 기준으로 정렬됨)
         base_h, base_s, base_v = colorsys.rgb_to_hsv(r/255.0, g/255.0, b/255.0)
@@ -756,19 +799,19 @@ class LatexColorTabs(QWidget):
                 match = True
                 
                 # R 매칭: 원래 값이 0인지 확인하기 위해 r_text 사용
-                if r_text == '0' and cr != 0.0:
+                if r_text == '0' and to255(cr) != 0:
                     match = False
                 elif r_text != '0' and not ((r/255.0) - tol_r_scale <= cr <= (r/255.0) + tol_r_scale):
                     match = False
                 
                 # G 매칭
-                if g_text == '0' and cg != 0.0:
+                if g_text == '0' and to255(cg) != 0:
                     match = False
                 elif g_text != '0' and not ((g/255.0) - tol_g_scale <= cg <= (g/255.0) + tol_g_scale):
                     match = False
                 
                 # B 매칭
-                if b_text == '0' and cb != 0.0:
+                if b_text == '0' and to255(cb) != 0:
                     match = False
                 elif b_text != '0' and not ((b/255.0) - tol_b_scale <= cb <= (b/255.0) + tol_b_scale):
                     match = False
@@ -865,7 +908,7 @@ class LatexColorTabs(QWidget):
         self.info.setText("색상을 클릭하세요")
         self.preview.setAutoFillBackground(False)
         self.current_color = None
-        self.global_search_cb.setChecked(False)
+        self.palette_selector.set_all(False)
 
         self.trigger_search()
         self.show_status("팔레트를 새로고침하고 초기화했습니다.")
@@ -885,7 +928,7 @@ class LatexColorTabs(QWidget):
     def fill_and_search_rgb(self):
         # 1. 선택된 색상이 없으면 무시
         if not self.current_color:
-            self.status.setText("먼저 기준이 될 색상을 클릭해주세요.")
+            self.show_status("먼저 기준이 될 색상을 클릭해주세요.")
             return
 
         # 2. current_color에서 RGB 값 추출
@@ -899,12 +942,12 @@ class LatexColorTabs(QWidget):
         self.b_input.setText(str(b))
 
         # 4. 전체 패널 검색 체크박스를 켜주면 더 유용할 수 있습니다 (선택 사항)
-        self.global_search_cb.setChecked(True)
+        self.palette_selector.set_all(True)
 
         # 5. 기존에 만들어두신 RGB 검색 함수(rgb_search) 강제 호출
         self.rgb_search()
         
-        self.status.setText(f"선택한 색상({r},{g},{b}) 기준으로 비슷한 색상을 검색합니다.")
+        self.show_status(f"선택한 색상({r},{g},{b}) 기준으로 비슷한 색상을 검색합니다.")
 
     def fill_and_search_complementary(self):
         # 1. 선택된 색상이 없으면 안내 후 종료
@@ -928,7 +971,7 @@ class LatexColorTabs(QWidget):
         self.b_input.setText(str(comp_b))
 
         # 5. 보색은 보통 다른 팔레트에 있을 확률이 높으므로 전체 패널 검색 활성화
-        self.global_search_cb.setChecked(True)
+        self.palette_selector.set_all(True)
 
         # 6. RGB 검색 함수 실행
         self.rgb_search()
