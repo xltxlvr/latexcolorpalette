@@ -9,19 +9,15 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import (
     QColor, QPalette, QGuiApplication, QShortcut,
-    QKeySequence, QAction, QIcon
+    QKeySequence, QAction, QIcon, QDesktopServices
 )
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QUrl, QEvent
 from PySide6.QtWidgets import QSizePolicy
 import colorsys
 import random
 
-def get_usercolordef_path():
-    # 1. 현재 폴더에서 먼저 찾기
-    local_path = os.path.join(os.path.abspath("."), "usercolordef.tex")
-    if os.path.exists(local_path):
-        return local_path
-
+def _run_kpsewhich(*args):
+    """kpsewhich를 실행해 결과 문자열을 돌려줍니다. 실패하거나 결과가 없으면 None."""
     env = os.environ.copy()
     if platform.system() == "Darwin":
         env["PATH"] = env.get("PATH", "") + ":/Library/TeX/texbin:/usr/local/bin:/opt/homebrew/bin"
@@ -33,11 +29,9 @@ def get_usercolordef_path():
     if sys.platform == "win32":
         kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
 
-    # 2. 현재 폴더에 없으면 kpsewhich를 통해 찾기
     try:
-        # kpsewhich 명령어 실행
         result = subprocess.run(
-            ['kpsewhich', 'usercolordef.tex'],
+            ['kpsewhich', *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -46,21 +40,79 @@ def get_usercolordef_path():
             **kwargs,
             env=env
         )
-        
-        # 결과값에서 공백 및 줄바꿈 제거 후 반환
-        kpsewhich_path = result.stdout.strip()
-        if kpsewhich_path:
-            return kpsewhich_path
-            
+        return result.stdout.strip() or None
     except subprocess.CalledProcessError:
-        # kpsewhich 명령어가 실행되었으나 파일을 찾지 못한 경우 (exit code 1)
-        pass
+        # kpsewhich가 실행되었으나 찾지 못한 경우 (exit code 1)
+        return None
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        # 시스템 환경변수에 kpsewhich 명령어 자체가 없는 경우 (TeX 미설치 등)
-        pass
+        # kpsewhich 명령어 자체가 없는 경우 (TeX 미설치 등)
+        return None
 
-    # 1, 2번 방법 모두 실패한 경우
-    return None
+def get_usercolordef_path():
+    # 1. 현재 폴더에서 먼저 찾기
+    local_path = os.path.join(os.path.abspath("."), "usercolordef.tex")
+    if os.path.exists(local_path):
+        return local_path
+
+    # 2. 현재 폴더에 없으면 kpsewhich를 통해 찾기 (없으면 None)
+    return _run_kpsewhich('usercolordef.tex')
+
+def recommended_usercolordef_path():
+    """권장 위치: $TEXMFHOME/tex/latex/latexcolorpalette/usercolordef.tex (TeX를 못 찾으면 None)"""
+    texmfhome = _run_kpsewhich('-var-value', 'TEXMFHOME')
+    if not texmfhome:
+        return None
+    # TEXMFHOME이 여러 경로({a,b} 또는 경로 구분자로 연결)일 수 있어 첫 항목만 사용
+    first = texmfhome.strip("{}").split(",")[0].split(os.pathsep)[0]
+    return os.path.join(os.path.expanduser(first), "tex", "latex", "latexcolorpalette", "usercolordef.tex")
+
+def _mtime(path):
+    """파일 수정 시각(없으면 None)"""
+    try:
+        return os.stat(path).st_mtime_ns if path else None
+    except OSError:
+        return None
+
+def _fmt_num(v):
+    """0.5 → '0.5', 1.0 → '1', 0.3333333 → '0.3333' (LaTeX 색상 값용)"""
+    t = f"{v:.4f}".rstrip("0").rstrip(".")
+    return t if t else "0"
+
+def make_definecolor_line(name, color_data):
+    """원본 정의 방식(CMYK/RGB/HTML/rgb)을 최대한 살려 \\definecolor 한 줄을 만듭니다."""
+    exact = color_data['exact']
+    r, g, b = color_data['rgb']
+    if exact == 'cmyk':
+        model, val = 'cmyk', ",".join(_fmt_num(v) for v in color_data['cmyk'])
+    elif exact == 'RGB':
+        model, val = 'RGB', f"{to255(r)},{to255(g)},{to255(b)}"
+    elif exact == 'HTML':
+        model, val = 'HTML', "{:02X}{:02X}{:02X}".format(to255(r), to255(g), to255(b))
+    else:  # 'rgb', 'both'
+        model, val = 'rgb', ",".join(_fmt_num(v) for v in (r, g, b))
+    return f"\\definecolor{{{name}}}{{{model}}}{{{val}}}"
+
+USERCOLORDEF_TEMPLATE = (
+    "%%% usercolordef.tex - LaTeX Colors Palette 사용자 정의 색상\n"
+    "%%% 한 줄에 하나씩: \\definecolor{이름}{rgb|RGB|HTML|cmyk}{값}\n"
+    "%%% 문서에서는 \\input{usercolordef} 로 불러 쓸 수 있습니다.\n"
+)
+
+def open_in_system_editor(path):
+    """시스템 기본 프로그램으로 파일을 엽니다. 성공 여부를 돌려줍니다."""
+    if QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+        return True
+    # .tex에 연결된 프로그램이 없을 때의 대비책: 기본 텍스트 편집기
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-t", path])
+            return True
+        if sys.platform == "win32":
+            subprocess.Popen(["notepad", path])
+            return True
+    except OSError:
+        pass
+    return False
 
 # --- 1. 전역 색상 변환 함수 ---
 def to255(v):
@@ -353,9 +405,12 @@ class LatexColorTabs(QWidget):
         self.per_tab = per_tab
         self.all_palettes = {}  # 모든 패널 데이터를 담는 캐시 공간
         self.current_color = None
+        self.current_color_data = None
 
         layout = QVBoxLayout()
         self.temp_usercolors = {}
+        self._user_path = None    # 마지막으로 읽은 usercolordef.tex 경로
+        self._user_mtime = None   # 그때의 수정 시각 (창 활성화 때 변경 감지용)
 
         # 팔레트 선택 콤보박스
         self.combo_box = QComboBox()
@@ -387,6 +442,24 @@ class LatexColorTabs(QWidget):
         btn_layout.addWidget(self.copy_hex_btn)
         btn_layout.addWidget(self.copy_rgb_btn)
         btn_layout.addWidget(self.copy_cmyk_btn)
+
+        self.add_user_btn = QPushButton("usercolordef에 추가")
+        self.add_user_btn.setToolTip("선택한 색을 usercolordef.tex 끝에 \\definecolor 한 줄로 추가합니다.")
+        self.add_user_btn.clicked.connect(self.add_to_usercolordef)
+        btn_layout.addWidget(self.add_user_btn)
+
+        # usercolordef 패널을 볼 때만 보이는 편집 버튼
+        self.edit_user_btn = QPushButton("usercolordef.tex 편집")
+        self.edit_user_btn.setToolTip("시스템 편집기로 usercolordef.tex를 엽니다. 저장 후 F5로 새로고침하세요.")
+        self.edit_user_btn.clicked.connect(self.edit_usercolordef)
+        self.edit_user_btn.setVisible(False)
+        btn_layout.addWidget(self.edit_user_btn)
+
+        self.reload_user_btn = QPushButton("다시 읽기")
+        self.reload_user_btn.setToolTip("usercolordef.tex만 다시 읽습니다. (검색 상태는 유지)")
+        self.reload_user_btn.clicked.connect(lambda: self.reload_usercolordef())
+        self.reload_user_btn.setVisible(False)
+        btn_layout.addWidget(self.reload_user_btn)
         layout.addLayout(btn_layout)
 
         # 검색 영역 (텍스트 + 체크박스)
@@ -494,6 +567,12 @@ class LatexColorTabs(QWidget):
         menu.addAction(copy_rgb_action)
         menu.addAction(copy_cmyk_action)
 
+        menu.addSeparator()
+        menu.addAction("usercolordef에 추가", self.add_to_usercolordef)
+        if self.is_user_panel_open():
+            menu.addAction("usercolordef.tex 편집 (시스템 편집기)", self.edit_usercolordef)
+            menu.addAction("usercolordef.tex 다시 읽기", self.reload_usercolordef)
+
         menu.exec(event.globalPos())
 
 
@@ -552,6 +631,8 @@ class LatexColorTabs(QWidget):
 
         # 3. 로컬 파일도 알파벳순 저장
         local_path = get_usercolordef_path()
+        self._user_path = local_path
+        self._user_mtime = _mtime(local_path)
         
         if local_path:
             self.all_palettes["usercolordef (local)"] = dict(sorted(parse_tex_colors(local_path).items()))
@@ -562,7 +643,132 @@ class LatexColorTabs(QWidget):
 
         self.show_status("모든 팔레트 로드 완료")
 
+    def reload_usercolordef(self):
+        """usercolordef.tex만 다시 읽습니다. 검색어·선택 패널·선택한 색은 그대로 둡니다.
+        앱에서 임시로 추가한 색(temp_usercolors)은 유지하되, 파일에 같은 이름이 있으면 파일 쪽을 씁니다."""
+        path = get_usercolordef_path()
+        file_colors = parse_tex_colors(path) if path else {}
+        merged = {**self.temp_usercolors, **file_colors}
+        self.all_palettes["usercolordef (local)"] = dict(sorted(merged.items()))
+        self._user_path = path
+        self._user_mtime = _mtime(path)
+
+        # 지금 화면에 이 패널이 보이는 경우에만 목록을 갱신 (다른 패널 보는 중이면 탭 위치를 건드리지 않음)
+        if self.is_user_panel_open() or "usercolordef (local)" in self.palette_selector.selected():
+            self.trigger_search()
+        if path:
+            self.show_status(f"usercolordef.tex를 다시 읽었습니다: 색상 {len(merged)}개")
+        else:
+            self.show_status("usercolordef.tex를 찾을 수 없습니다.")
+
+    def check_usercolordef_changed(self):
+        """창이 다시 활성화될 때 호출: 마지막으로 읽은 파일의 수정 시각이 바뀌었으면 다시 읽습니다."""
+        if self._user_path is None:
+            return
+        if _mtime(self._user_path) != self._user_mtime:
+            self.reload_usercolordef()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self.check_usercolordef_changed()
+
+    def is_user_panel_open(self):
+        return self.combo_box.currentText() == "usercolordef (local)"
+
+    def _ensure_usercolordef_file(self):
+        """usercolordef.tex 경로를 돌려줍니다. 없으면 권장 위치에 새로 만들지 묻고, 취소/실패하면 None."""
+        path = get_usercolordef_path()
+        if path:
+            return path
+        target = recommended_usercolordef_path()
+        if not target:
+            QMessageBox.warning(
+                self, "usercolordef.tex 없음",
+                "usercolordef.tex를 찾을 수 없고, TeX 배포판(kpsewhich)도 찾지 못해 "
+                "권장 위치를 정할 수 없습니다.\n\n"
+                "앱을 실행하는 폴더에 usercolordef.tex를 만들어 두세요."
+            )
+            return None
+        answer = QMessageBox.question(
+            self, "usercolordef.tex 만들기",
+            "usercolordef.tex 파일이 없습니다.\n권장 위치에 새로 만들까요?\n\n" + target,
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if answer != QMessageBox.Yes:
+            return None
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(USERCOLORDEF_TEMPLATE)
+        except OSError as e:
+            QMessageBox.warning(self, "파일 만들기 실패", f"{target}\n\n{e}")
+            return None
+        return target
+
+    def edit_usercolordef(self):
+        """usercolordef.tex를 시스템 편집기로 엽니다. 파일이 없으면 권장 위치에 새로 만들지 묻습니다."""
+        existed = bool(get_usercolordef_path())
+        path = self._ensure_usercolordef_file()
+        if not path:
+            return
+        if not existed:
+            self.reload_usercolordef()
+
+        if open_in_system_editor(path):
+            self.show_status(f"편집기로 열었습니다: {path}  (저장 후 창을 다시 클릭하면 반영됩니다)")
+        else:
+            QMessageBox.warning(self, "열기 실패", f"편집기로 열지 못했습니다.\n\n{path}")
+
+    def add_to_usercolordef(self):
+        """선택한 색(어느 패널이든)을 usercolordef.tex 끝에 \\definecolor 한 줄로 추가합니다."""
+        if not self.current_color or not self.current_color_data:
+            self.show_status("먼저 추가할 색을 클릭해주세요.")
+            return
+        actual_name = self.current_color[0]
+        data = self.current_color_data
+
+        # 이름 입력: LaTeX 색상 이름으로 쓸 수 없는 문자·이미 있는 이름은 다시 묻습니다.
+        existing = {n.lower() for n in self.all_palettes.get("usercolordef (local)", {})}
+        name = actual_name
+        while True:
+            name, ok = QInputDialog.getText(
+                self, "usercolordef에 추가",
+                f"저장할 색상 이름:\n{make_definecolor_line('…', data)}", text=name
+            )
+            name = name.strip()
+            if not ok or not name:
+                return
+            if re.search(r"[\s{}%,\\#$&~^]", name):
+                QMessageBox.warning(self, "이름 오류", "공백과 { } % , \\ # $ & ~ ^ 는 이름에 쓸 수 없습니다.")
+            elif name.lower() in existing:
+                QMessageBox.warning(self, "이름 중복", f"'{name}' 이름이 usercolordef에 이미 있습니다. 다른 이름을 입력하세요.")
+            else:
+                break
+
+        path = self._ensure_usercolordef_file()
+        if not path:
+            return
+        line = make_definecolor_line(name, data)
+        try:
+            with open(path, "a+", encoding="utf-8", newline="") as f:
+                f.seek(0, os.SEEK_END)
+                needs_nl = f.tell() > 0
+                if needs_nl:
+                    f.seek(f.tell() - 1)
+                    needs_nl = f.read(1) not in ("\n", "\r")
+                    f.seek(0, os.SEEK_END)
+                f.write(("\n" if needs_nl else "") + line + "\n")
+        except OSError as e:
+            QMessageBox.warning(self, "저장 실패", f"{path}\n\n{e}")
+            return
+
+        self.reload_usercolordef()
+        self.show_status(f"추가했습니다: {line}  → {path}")
+
     def on_combo_changed(self):
+        self.edit_user_btn.setVisible(self.is_user_panel_open())
+        self.reload_user_btn.setVisible(self.is_user_panel_open())
         # 콤보박스가 변경되면 기존 검색어를 바탕으로 다시 필터링합니다.
         self.trigger_search()
 
@@ -628,6 +834,7 @@ class LatexColorTabs(QWidget):
         
         # 복사 기능을 위해 actual_name 과 원본 값을 상태로 저장
         self.current_color = (actual_name, (r_i, g_i, b_i), (c, m, y, k))
+        self.current_color_data = color_data  # 원본 정의 방식 포함 (usercolordef에 추가할 때 사용)
 
     def copy_name(self):
         if self.current_color:
@@ -908,6 +1115,7 @@ class LatexColorTabs(QWidget):
         self.info.setText("색상을 클릭하세요")
         self.preview.setAutoFillBackground(False)
         self.current_color = None
+        self.current_color_data = None
         self.palette_selector.set_all(False)
 
         self.trigger_search()
