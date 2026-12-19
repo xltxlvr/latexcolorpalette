@@ -53,6 +53,16 @@ LaTeX에서 쓸 수 있는 색상 이름을 한 화면에서 훑어보고, 이�
 
 `usercolordef.tex`는 `\definecolor{이름}{rgb|RGB|HTML|cmyk}{값}` 형식의 줄을 읽습니다.
 
+### usercolordef.tex 편집
+
+`usercolordef (local)` 팔레트를 열면 `usercolordef.tex 편집` 버튼이 나타나며, 우클릭 메뉴에서도 같은 항목을 쓸 수 있습니다. 위 순서로 찾은 파일을 시스템 기본 편집기로 엽니다. 저장한 뒤 앱 창을 다시 클릭하면 파일의 수정 시각을 확인해 바뀐 경우 `usercolordef`만 자동으로 다시 읽습니다. `다시 읽기` 버튼(또는 우클릭 메뉴)으로 직접 읽을 수도 있습니다. 이때 검색어·선택한 패널·선택한 색은 그대로 유지되고, `F5`는 이전처럼 모든 것을 초기화합니다. 앱에서 임시로 추가한 색은 유지되며, 파일에 같은 이름이 있으면 파일 내용이 우선합니다.
+
+### 선택한 색을 usercolordef에 추가
+
+어느 패널에서든 색을 클릭한 뒤 `usercolordef에 추가` 버튼(또는 우클릭 메뉴)을 누르면, 이름을 정해 `usercolordef.tex` 끝에 `\definecolor` 한 줄로 바로 저장합니다. 원본이 CMYK이면 `{cmyk}`, RGB/HTML이면 같은 방식으로, 그 외에는 `{rgb}`로 기록하며 저장 직후 `usercolordef` 팔레트에 반영됩니다. 이미 있는 이름이나 LaTeX에서 쓸 수 없는 문자가 든 이름은 다시 묻습니다.
+
+파일이 어디에도 없으면 권장 위치인 `$TEXMFHOME/tex/latex/latexcolorpalette/usercolordef.tex`(`kpsewhich -var-value TEXMFHOME`로 계산)에 새로 만들지 물어봅니다. 현재 폴더에 파일이 있으면 그 파일이 우선합니다.
+
 ## 실행 (소스에서)
 
 Python 3와 PySide6가 필요합니다. Python 3.13 + PySide6 6.12 + PyInstaller 6.22 조합(Linux)에서 빌드와 실행을 확인했습니다.
